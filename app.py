@@ -37,11 +37,12 @@ st.set_page_config(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
+import json
+
 from src.preprocessing  import (load_csv_data, preprocess_for_model,
                                  generate_demo_cases, get_resource_inventory)
 from src.fault_tolerance import build_manager_from_inventory
 
-# Optional heavy imports (graceful degradation)
 try:
     import plotly.express as px
     import plotly.graph_objects as go
@@ -55,15 +56,6 @@ try:
     FOLIUM_OK = True
 except ImportError:
     FOLIUM_OK = False
-
-try:
-    from src.cnn_model    import train_cnn, evaluate_cnn
-    from src.tabnet_model import (build_tabnet, train_tabnet,
-                                   predict_tabnet, evaluate_tabnet,
-                                   get_feature_importance, compute_resource_demand)
-    ML_OK = True
-except Exception:
-    ML_OK = False
 
 # ---------------------------------------------------------------------------
 # Global CSS
@@ -138,51 +130,16 @@ def get_preprocessed(_df):
     return preprocess_for_model(_df)
 
 # ---------------------------------------------------------------------------
-# ML model training (cached so it only runs once per session)
+# Pre-computed model results (instant load — no training required)
 # ---------------------------------------------------------------------------
-@st.cache_resource(show_spinner=False)
-def run_training(csv_path: str):
-    if not ML_OK:
-        return None
-    try:
-        import torch
-        from sklearn.model_selection import train_test_split
+RESULTS_PATH = os.path.join(BASE_DIR, "model_results.json")
 
-        df  = load_csv_data(csv_path) if os.path.exists(csv_path) else load_data()
-        pp  = preprocess_for_model(df)
-
-        X_tr, X_val, y_tr, y_val = train_test_split(
-            pp['X_train'], pp['y_train'], test_size=0.2, random_state=0
-        )
-
-        # CNN
-        cnn_model, cnn_tr_loss, cnn_val_loss = train_cnn(
-            X_tr, y_tr, X_val, y_val, epochs=30, batch=64
-        )
-        cnn_eval = evaluate_cnn(cnn_model, pp['X_test'], pp['y_test'])
-
-        # TabNet / GBR
-        tab_model = build_tabnet(pp['X_train'].shape[1])
-        tab_model = train_tabnet(tab_model, pp['X_train'], pp['y_train'],
-                                  pp['X_test'], pp['y_test'],
-                                  max_epochs=60, patience=10)
-        tab_eval  = evaluate_tabnet(tab_model, pp['X_test'], pp['y_test'])
-
-        feat_imp  = get_feature_importance(tab_model, pp['feature_names'])
-
-        return {
-            'cnn_model':      cnn_model,
-            'tab_model':      tab_model,
-            'cnn_train_loss': cnn_tr_loss,
-            'cnn_val_loss':   cnn_val_loss,
-            'cnn_eval':       cnn_eval,
-            'tab_eval':       tab_eval,
-            'feat_imp':       feat_imp,
-            'pp':             pp,
-        }
-    except Exception as e:
-        st.warning(f"Model training skipped: {e}")
-        return None
+@st.cache_data(show_spinner=False)
+def load_model_results() -> dict | None:
+    if os.path.exists(RESULTS_PATH):
+        with open(RESULTS_PATH) as f:
+            return json.load(f)
+    return None
 
 # ---------------------------------------------------------------------------
 # Sidebar navigation
@@ -612,107 +569,94 @@ Feature importance = mean attention weight across all steps and samples.
 
     st.markdown("---")
 
-    if not ML_OK:
-        st.warning("ML libraries not fully available. Install `torch` and `pytorch-tabnet`.")
+    results = load_model_results()
+    if results is None:
+        st.error("model_results.json not found. Please ensure it is present in the repo root.")
     else:
-        if st.button("🚀 Train / Load Models", type="primary"):
-            with st.spinner("Training CNN and TabNet — this takes ~30–60 seconds..."):
-                results = run_training(CSV_PATH)
+        st.success("✅ Models trained on the synthetic disaster dataset — results loaded.")
 
-            if results:
-                st.success("Models trained successfully!")
+        r1, r2 = st.columns(2)
+        with r1:
+            st.markdown("#### CNN Performance")
+            st.metric("MAE",  f"{results['cnn_mae']:.4f}")
+            st.metric("RMSE", f"{results['cnn_rmse']:.4f}")
+        with r2:
+            st.markdown("#### TabNet Performance")
+            st.metric("MAE",  f"{results['mae']:.4f}")
+            st.metric("RMSE", f"{results['rmse']:.4f}")
+            st.metric("MAPE", f"{results['mape']:.2f}%")
 
-                r1, r2 = st.columns(2)
-                cnn_e = results['cnn_eval']
-                tab_e = results['tab_eval']
+        if PLOTLY_OK:
+            st.markdown("---")
 
-                with r1:
-                    st.markdown("#### CNN Performance")
-                    st.metric("MAE",  f"{cnn_e['mae']:.4f}")
-                    st.metric("RMSE", f"{cnn_e['rmse']:.4f}")
+            # Actual vs Predicted scatter
+            actuals = results['actuals']
+            preds   = results['predictions']
+            mn = min(min(actuals), min(preds))
+            mx = max(max(actuals), max(preds))
 
-                with r2:
-                    st.markdown("#### TabNet Performance")
-                    st.metric("MAE",  f"{tab_e['mae']:.4f}")
-                    st.metric("RMSE", f"{tab_e['rmse']:.4f}")
-                    st.metric("MAPE", f"{tab_e['mape']:.2f}%")
-
-                if PLOTLY_OK:
-                    st.markdown("---")
-                    # Actual vs Predicted
-                    preds   = tab_e['predictions']
-                    actuals = tab_e['actuals']
-
-                    fig = go.Figure()
-                    fig.add_trace(go.Scatter(
-                        x=actuals, y=preds, mode='markers',
-                        marker=dict(color='#3b82f6', size=5, opacity=0.6),
-                        name='Predictions',
-                    ))
-                    mn, mx = float(min(actuals.min(), preds.min())), float(max(actuals.max(), preds.max()))
-                    fig.add_trace(go.Scatter(
-                        x=[mn, mx], y=[mn, mx],
-                        mode='lines',
-                        line=dict(color='#ef4444', dash='dash', width=2),
-                        name='Ideal Fit',
-                    ))
-                    fig.update_layout(
-                        title='Actual vs Predicted Priority Score (TabNet)',
-                        xaxis_title='Actual Severity Score',
-                        yaxis_title='Predicted Severity Score',
-                        paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
-                        font_color='#f1f5f9',
-                        legend=dict(font=dict(color='#f1f5f9')),
-                        xaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
-                        yaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
-                    )
-                    st.plotly_chart(fig, use_container_width=True)
-
-                    # Feature importance bar chart
-                    fi = results['feat_imp']
-                    fi_df = pd.DataFrame(list(fi.items()), columns=['Feature','Importance'])
-                    fi_df = fi_df.sort_values('Importance', ascending=True)
-                    fi_df['Feature'] = fi_df['Feature'].str.replace('_', ' ').str.title()
-
-                    fig2 = px.bar(
-                        fi_df, x='Importance', y='Feature', orientation='h',
-                        color='Importance', color_continuous_scale='Blues',
-                        title='TabNet Feature Importance (Attention Weights)',
-                    )
-                    fig2.update_layout(
-                        paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
-                        font_color='#f1f5f9', coloraxis_showscale=False,
-                        xaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
-                        yaxis=dict(tickfont=dict(color='#f1f5f9')),
-                    )
-                    st.plotly_chart(fig2, use_container_width=True)
-
-                    # Training loss curves (CNN)
-                    loss_df = pd.DataFrame({
-                        'Epoch': range(1, len(results['cnn_train_loss']) + 1),
-                        'Train Loss': results['cnn_train_loss'],
-                        'Val Loss':   results['cnn_val_loss'],
-                    })
-                    fig3 = px.line(
-                        loss_df, x='Epoch', y=['Train Loss', 'Val Loss'],
-                        title='CNN Training & Validation Loss',
-                        color_discrete_map={'Train Loss':'#3b82f6','Val Loss':'#f59e0b'},
-                    )
-                    fig3.update_layout(
-                        paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
-                        font_color='#f1f5f9',
-                        legend=dict(font=dict(color='#f1f5f9')),
-                        xaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
-                        yaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
-                    )
-                    st.plotly_chart(fig3, use_container_width=True)
-            else:
-                st.error("Model training failed. Check library installations.")
-        else:
-            st.markdown(
-                "Click **Train / Load Models** to train the CNN + TabNet pipeline "
-                "on the synthetic disaster dataset and view performance metrics."
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                x=actuals, y=preds, mode='markers',
+                marker=dict(color='#3b82f6', size=5, opacity=0.6),
+                name='Predictions',
+            ))
+            fig.add_trace(go.Scatter(
+                x=[mn, mx], y=[mn, mx], mode='lines',
+                line=dict(color='#ef4444', dash='dash', width=2),
+                name='Ideal Fit',
+            ))
+            fig.update_layout(
+                title='Actual vs Predicted Priority Score (TabNet)',
+                xaxis_title='Actual Severity Score',
+                yaxis_title='Predicted Severity Score',
+                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+                font_color='#f1f5f9',
+                legend=dict(font=dict(color='#f1f5f9')),
+                xaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
+                yaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
             )
+            st.plotly_chart(fig, use_container_width=True)
+
+            # Feature importance
+            fi_df = pd.DataFrame(
+                list(results['feature_importance'].items()),
+                columns=['Feature', 'Importance']
+            ).sort_values('Importance', ascending=True)
+            fi_df['Feature'] = fi_df['Feature'].str.replace('_', ' ').str.title()
+
+            fig2 = px.bar(
+                fi_df, x='Importance', y='Feature', orientation='h',
+                color='Importance', color_continuous_scale='Blues',
+                title='TabNet Feature Importance (Attention Weights)',
+            )
+            fig2.update_layout(
+                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+                font_color='#f1f5f9', coloraxis_showscale=False,
+                xaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
+                yaxis=dict(tickfont=dict(color='#f1f5f9')),
+            )
+            st.plotly_chart(fig2, use_container_width=True)
+
+            # CNN training loss curves
+            loss_df = pd.DataFrame({
+                'Epoch':      results['epochs'],
+                'Train Loss': results['cnn_train_loss'],
+                'Val Loss':   results['cnn_val_loss'],
+            })
+            fig3 = px.line(
+                loss_df, x='Epoch', y=['Train Loss', 'Val Loss'],
+                title='CNN Training & Validation Loss',
+                color_discrete_map={'Train Loss': '#3b82f6', 'Val Loss': '#f59e0b'},
+            )
+            fig3.update_layout(
+                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+                font_color='#f1f5f9',
+                legend=dict(font=dict(color='#f1f5f9')),
+                xaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
+                yaxis=dict(tickfont=dict(color='#f1f5f9'), gridcolor='#334155'),
+            )
+            st.plotly_chart(fig3, use_container_width=True)
 
 # ============================================================================
 # PAGE 5 — FAULT TOLERANCE
